@@ -1366,6 +1366,14 @@
       "matched": "SM Megamall",
       "ref": "relation/7890377"
     },
+    "sm:sm-nuvali": {
+      "lat": 14.228049,
+      "lon": 121.049592,
+      "source": "osm",
+      "precision": "exact",
+      "matched": "SM Nuvali",
+      "ref": "way/1306713516"
+    },
     "sm:sm-savemore-apalit": {
       "lat": 14.95842,
       "lon": 120.787172,

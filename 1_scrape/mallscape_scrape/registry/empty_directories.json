@@ -6,6 +6,11 @@
       "evidence": "Listed in Megaworld's mall feed as uid bltd1ea5541ca1324e8. All 2,101 entries of the chain-wide tenant feed were scanned and not one references that uid.",
       "checked": "2026-08-30"
     },
+    "megaworld:tuscany-at-mckinley-hill": {
+      "name": "Tuscany at McKinley Hill",
+      "evidence": "Listed in Megaworld's mall feed as uid blt22d5a3dcb40f49de (last published 2026-10-29; first seen in the 2026-11-02 scrape). None of the 2,141 entries of the chain-wide tenant feed references that uid, and the query the site's own mall page sends for its stores (reference $in_query name 'Tuscany at McKinley Hill') returns count 0, so the page's 'Find Stores' section renders empty. Megaworld files Tuscany's shops under Venice Grand Canal Mall instead: 24 of that mall's 308 tenants have a Tuscany address ('Tuscany', 'Tuscany Private Estates' or 'Tuscany Private Estate'), and all 24 are scraped there.",
+      "checked": "2026-11-28"
+    },
     "robinsons:cybergate-bacolod": {
       "name": "Robinsons Cybergate Bacolod",
       "evidence": "The mall-info page loads and is titled, but its directory container holds no store-name elements, and vmd.robinsonsmalls.com lists no Cybergate Bacolod page to fall back to. Recorded in robinsons_coverage.json as the one property with a page but no directory.",
@@ -20,6 +25,11 @@
       "name": "SM Makati",
       "evidence": "The tenants API returns counts:0 for mallCode SMKT, and the public directory page /mall-directory/sm-makati/shops/ answers 404.",
       "checked": "2026-08-30"
+    },
+    "sm:sm-nuvali": {
+      "name": "SM Nuvali",
+      "evidence": "Listed as mallCode SNUV (first seen in the 2026-11-16 scrape), and its information page shows the mall open 10:00 AM - 09:00 PM daily. The tenants API returns counts:0 for mallCode SNUV, and the public directory page /mall-directory/sm-nuvali/shops/ answers 404.",
+      "checked": "2026-11-28"
     },
     "waltermart:mabalacat": {
       "name": "WalterMart Mabalacat",
