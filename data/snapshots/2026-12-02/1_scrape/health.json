@@ -1,0 +1,21 @@
+{
+  "run_date": "2026-12-02",
+  "chains": [
+    "araneta",
+    "ayala",
+    "filinvest",
+    "fishermall",
+    "megaworld",
+    "ortigas",
+    "robinsons",
+    "sm",
+    "starmall",
+    "waltermart"
+  ],
+  "problems": [
+    "ortigas: scrape failed entirely (DNSError: Failed to perform, curl: (6) Could not resolve host: ortigasmalls.com. See https://curl.se/libcurl/c/libcurl-errors.html first for more details.)",
+    "araneta: FAILED farmers-plaza: FetchError: farmers-plaza: building filter ignored on /shopping page 1 - 30 of 30 cards are in other venues",
+    "araneta: mall(s) no longer on /malls: ['farmers-plaza'] - slug renamed or mall delisted"
+  ],
+  "notices": []
+}
