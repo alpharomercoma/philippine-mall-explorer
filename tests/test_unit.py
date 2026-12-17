@@ -530,9 +530,28 @@ class TestCarryFailedMalls:
                               ("sm", "s"), ("ayala", "a")], columns=["chain", "mall_id"])
         monkeypatch.setattr(pipeline, "health_path", lambda date: health)
         monkeypatch.setattr(pipeline.storage, "read", lambda *a: malls)
-        assert pipeline._scraped_cleanly("2026-12-02") == {("araneta", "ali-mall")}
+        # every chain named in a problem is out, and so are its malls
+        assert pipeline._scraped_cleanly("2026-12-02") == set()
+        health.write_text(json.dumps({
+            "chains": ["araneta", "ayala"],
+            "problems": ["araneta: farmers-plaza: no est-card tenants found - markup may have changed",
+                         "megaworld:tuscany (T) published no tenants and is not in empty_directories.json"],
+        }))
+        assert pipeline._scraped_cleanly("2026-12-02") == {("ayala", "a")}
         health.unlink()
         assert pipeline._scraped_cleanly("2026-12-02") == set()
+
+    def test_a_clean_snapshot_with_no_stores_at_all_still_stops_the_search(self, monkeypatch):
+        import pandas as pd
+
+        pipeline = self.wire(monkeypatch, {
+            "2026-11-02": self.rows("araneta", "farmers-plaza", 205, "2026-11-02"),
+            "2026-12-02": [],
+        }, malls={"2026-12-02": [("araneta", "farmers-plaza")]},
+           clean={"2026-12-02": {("araneta", "farmers-plaza")}})
+        today = pd.DataFrame(self.rows("araneta", "ali-mall", 4, "2027-01-02"))
+        _, kept = pipeline.carry_failed_malls("2027-01-02", self.malls_of(today), today, {"araneta": {"farmers-plaza": "x"}}, set())
+        assert kept == {}
 
     def test_rows_older_than_the_cap_are_not_carried(self, monkeypatch):
         import pandas as pd
