@@ -7,8 +7,10 @@ the other chains.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -18,6 +20,11 @@ from mallscape_core.geo import region_for
 from mallscape_scrape import geocode, validate
 from mallscape_scrape.fetch import Fetcher, redact
 from mallscape_scrape.registry_of_scrapers import SCRAPERS
+
+# How far back `carry_failed_malls` may reach for a failed mall's rows:
+# about three monthly snapshots. Older than that, an empty mall is the
+# honest answer and the failing check says why.
+CARRY_MAX_DAYS = 100
 
 
 def run(chains: list[str], run_date: str, rate: float) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -174,7 +181,7 @@ def assemble(chains: list[str], run_date: str) -> tuple[pd.DataFrame, pd.DataFra
         )
 
     malls_df, stores_df, carried = reconcile_collapse(run_date, malls_df, stores_df)
-    stores_df, kept = carry_failed_malls(run_date, stores_df, failed_malls, carried | set(failed_chains))
+    stores_df, kept = carry_failed_malls(run_date, stores_df, failed_malls, set(failed_chains))
     warnings.extend(
         f"[{chain}] {mall_id}: scrape failed; kept its {n:,} stores from the {date} snapshot"
         for (chain, mall_id), (date, n) in sorted(kept.items())
@@ -251,6 +258,15 @@ def carry_failed_malls(
     stays in `failed_malls`, so the weekly check still fails until the scraper
     is fixed.
 
+    The search walks back past snapshots where the mall's scrape also failed
+    (Farmers Plaza on 2026-12-02), but stops at one where it was empty without
+    failing: that run saw the directory empty, and restoring older tenants
+    past it could bring back a closed mall's shops. It also stops at
+    CARRY_MAX_DAYS, so stale rows are never older than that.
+
+    A chain carried whole by `reconcile_collapse` is searched too: its rows
+    are the previous snapshot's, which may already lack the mall.
+
     Returns the stores frame and, per carried mall, (snapshot date, row count).
     """
     wanted = {
@@ -263,20 +279,41 @@ def carry_failed_malls(
         wanted -= set(zip(stores_df["chain"], stores_df["mall_id"], strict=True))
     found: dict[tuple[str, str], tuple[str, int]] = {}
     pieces = [stores_df]
-    for date in sorted((r for r in storage.runs() if r < run_date), reverse=True):
-        if not wanted - found.keys():
+    oldest = (dt.date.fromisoformat(run_date) - dt.timedelta(days=CARRY_MAX_DAYS)).isoformat()
+    for date in sorted((r for r in storage.runs() if oldest <= r < run_date), reverse=True):
+        if not wanted:
             break
         prev = storage.read(date, storage.SCRAPE, "stores")
         if prev is None or prev.empty:
             continue
-        for chain, mall_id in sorted(wanted - found.keys()):
+        prev_malls = storage.read(date, storage.SCRAPE, "malls")
+        listed = set() if prev_malls is None else set(zip(prev_malls["chain"], prev_malls["mall_id"], strict=True))
+        failed_then = _failed_in(date)
+        for chain, mall_id in sorted(wanted):
             rows = prev[(prev["chain"] == chain) & (prev["mall_id"] == mall_id)]
             if len(rows):
                 pieces.append(rows)
                 found[(chain, mall_id)] = (date, len(rows))
+                wanted.discard((chain, mall_id))
+            elif (chain, mall_id) in listed and (chain, mall_id) not in failed_then:
+                wanted.discard((chain, mall_id))  # empty there, and not by failure
     if not found:
         return stores_df, {}
     return pd.concat(pieces, ignore_index=True), found
+
+
+def _failed_in(run_date: str) -> set[tuple[str, str]]:
+    """(chain, mall_id) of every mall whose scrape raised in that run, read
+    back from its health record. A run without one vouches for nothing."""
+    path = health_path(run_date)
+    if not path.exists():
+        return set()
+    failed = set()
+    for problem in json.loads(path.read_text())["problems"]:
+        match = re.match(r"([a-z]+): FAILED ([^:]+):", problem)
+        if match:
+            failed.add((match.group(1), match.group(2)))
+    return failed
 
 
 def reconcile_collapse(

@@ -102,11 +102,15 @@ def is_end_page(html: str) -> bool:
 
 
 def directory_buildings(html: str) -> list[str]:
-    """The building names a directory page offers in its building filter."""
+    """The building names the directory's own building filter offers.
+
+    Only ``#buildingFilter``: the page also carries a site-search select with
+    its own building list, and a stale entry there must not vouch for a mall.
+    """
     tree = HTMLParser(html)
     return [
-        _text(o) for o in tree.css('select[name="building"] option, select#buildingFilter option')
-        if o.attributes.get("value") != "" and _text(o) and not _text(o).lower().startswith("all ")
+        _text(o) for o in tree.css("select#buildingFilter option")
+        if _text(o) and not _text(o).lower().startswith("all ")
     ]
 
 
@@ -132,7 +136,7 @@ class AranetaScraper(MallChainScraper):
 
     def __init__(self, fetcher):
         super().__init__(fetcher)
-        self._unfiltered: dict[str, list[tuple[str, str, str]]] = {}
+        self._unfiltered: dict[tuple[str, bool], list[tuple[str, str, str]]] = {}
 
     def discover_malls(self) -> list[Mall]:
         self._check_roster()
@@ -233,8 +237,14 @@ class AranetaScraper(MallChainScraper):
         return kept
 
     def _complex(self, directory: str) -> list[tuple[str, str, str]]:
-        """Every card in one directory, unfiltered, fetched once per run."""
-        if directory not in self._unfiltered:
+        """Every card in one directory, unfiltered, fetched once per run.
+
+        Keyed on whether the fetcher is bypassing its cache: the empty-mall
+        retry in `scrape_all` reads past the cache, and a memo filled from
+        cached pages would answer it with the same stale cards.
+        """
+        key = (directory, bool(getattr(self.fetcher, "_bypass", False)))
+        if key not in self._unfiltered:
             cards, ids = [], set()
             for _, page_cards in self._pages(directory, "araneta-city", {}):
                 for card in page_cards:
@@ -242,8 +252,8 @@ class AranetaScraper(MallChainScraper):
                         continue  # a card repeated across pages is one tenant
                     ids.add(card[0])
                     cards.append(card)
-            self._unfiltered[directory] = cards
-        return self._unfiltered[directory]
+            self._unfiltered[key] = cards
+        return self._unfiltered[key]
 
     def scrape_mall(self, mall: Mall) -> list[Store]:
         slug, building = mall.extra["slug"], mall.extra["building"]
@@ -259,10 +269,19 @@ class AranetaScraper(MallChainScraper):
                     c for c in self._complex(directory)
                     if same_building(split_location(c[2])[1], building)
                 ]
-                self.warn(
-                    f"{mall.mall_id}: /{directory} ignores building={slug}; took its "
-                    f"{len(cards)} card(s) from the unfiltered directory"
-                )
+                if not cards:
+                    # Unfiltered, nothing names this building: a renamed
+                    # building looks exactly like this, and the other
+                    # directories would hide it from the zero-store alert.
+                    self.alert(
+                        f"{mall.mall_id}: /{directory} ignores building={slug}, and no card in "
+                        f"the unfiltered directory names {building} - renamed or delisted?"
+                    )
+                else:
+                    self.warn(
+                        f"{mall.mall_id}: /{directory} ignores building={slug}; took its "
+                        f"{len(cards)} card(s) from the unfiltered directory"
+                    )
             for est_id, name, location in cards:
                 if not name:
                     continue

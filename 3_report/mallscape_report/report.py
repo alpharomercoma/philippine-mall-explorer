@@ -155,7 +155,15 @@ def build(run_date: str) -> str:
     for chain in sorted(malls["chain"].unique()):
         cm = malls[malls["chain"] == chain]
         mall_only = int((cm["property_type"] == "mall").sum())
-        fetched = sorted(cm["scraped_at"].unique())
+        # Stores too: a failed mall keeps older tenants under a fresh mall
+        # row, and the chain is only as current as its oldest listing.
+        fetched = sorted(
+            {str(d) for d in cm["scraped_at"].unique()}
+            | (
+                {str(d) for d in stores.loc[stores["chain"] == chain, "scraped_at"].unique()}
+                if "scraped_at" in stores.columns else set()
+            )
+        )
         host, method = SOURCES.get(chain, ("-", "-"))
         rows.append([
             chain,
