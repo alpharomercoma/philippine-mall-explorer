@@ -27,6 +27,12 @@ Gotchas:
   page then lists every establishment in the complex. A renamed slug would
   silently hand one mall hundreds of other venues' tenants, so every card's
   building is checked against the mall being scraped.
+- Since 2026-11 the site offers no filter value for Farmers Plaza at all
+  (its option in the directory's own building filter has no value, and
+  ``farmers-plaza``, ``Farmers Plaza`` and its id ``5`` are all ignored). A
+  mall whose filter is ignored on page 1 is therefore taken from the
+  unfiltered directories instead, by the building each card names; those
+  are read once per run and shared by every mall that needs them.
 - The old single-page directory matched only today's ``/shopping``. Dining
   and services were never captured before this rewrite, which is why the
   chain's listing count roughly doubled with it.
@@ -95,6 +101,15 @@ def is_end_page(html: str) -> bool:
     return grid is not None and "establishments found" in _text(grid)
 
 
+def directory_buildings(html: str) -> list[str]:
+    """The building names a directory page offers in its building filter."""
+    tree = HTMLParser(html)
+    return [
+        _text(o) for o in tree.css('select[name="building"] option, select#buildingFilter option')
+        if o.attributes.get("value") != "" and _text(o) and not _text(o).lower().startswith("all ")
+    ]
+
+
 def same_building(a: str, b: str) -> bool:
     """Building names compared the way a person reads them, not byte for byte."""
     return " ".join(a.split()).casefold() == " ".join(b.split()).casefold()
@@ -115,6 +130,10 @@ def split_location(location: str) -> tuple[str | None, str]:
 class AranetaScraper(MallChainScraper):
     chain = "araneta"
 
+    def __init__(self, fetcher):
+        super().__init__(fetcher)
+        self._unfiltered: dict[str, list[tuple[str, str, str]]] = {}
+
     def discover_malls(self) -> list[Mall]:
         self._check_roster()
         return [
@@ -133,7 +152,13 @@ class AranetaScraper(MallChainScraper):
     def _check_roster(self) -> None:
         """The four malls are hardcoded so their ids and addresses stay
         stable. Check them against the operator's own mall list each run, so
-        a new mall or a renamed slug is flagged rather than silently missed."""
+        a new mall or a renamed slug is flagged rather than silently missed.
+
+        A mall can leave /malls and still be open: Farmers Plaza lost its
+        link there in 2026-11 while its 207 tenants stayed in the directories.
+        So a mall missing from /malls is only an alert if the directories'
+        own building list has dropped it too.
+        """
         try:
             html = self.fetcher.get_text(f"{BASE}/malls")
         except Exception as exc:
@@ -146,67 +171,119 @@ class AranetaScraper(MallChainScraper):
         new, gone = sorted(live - set(MALLS)), sorted(set(MALLS) - live)
         if new:
             self.alert(f"NEW Araneta mall(s) on /malls not scraped: {new} - add to MALLS in araneta.py")
-        if gone:
-            self.alert(f"mall(s) no longer on /malls: {gone} - slug renamed or mall delisted")
+        if not gone:
+            return
+        try:
+            listed = directory_buildings(self.fetcher.get_text(f"{BASE}/shopping"))
+        except Exception as exc:
+            self.alert(f"mall(s) no longer on /malls: {gone}; could not read the directory's building list ({type(exc).__name__})")
+            return
+        for slug in gone:
+            name = MALLS[slug][1]
+            if any(same_building(name, b) for b in listed):
+                self.warn(
+                    f"{slug}: not linked from /malls, but {name} is still in the directory's "
+                    "building list - scraped as before"
+                )
+            else:
+                self.alert(f"mall(s) no longer on /malls: {[slug]} - slug renamed or mall delisted")
+
+    def _pages(self, directory: str, label: str, params: dict):
+        """Each page's cards, in order, until the directory's end page."""
+        for page in range(1, MAX_PAGES + 1):
+            html = self.fetcher.get_text(f"{BASE}/{directory}", {**params, "page": page})
+            cards = parse_cards(html)
+            if not cards:
+                if not is_end_page(html):
+                    raise FetchError(
+                        f"{label}: /{directory} page {page} has no tenant cards "
+                        "and is not the directory's end page - challenge or markup change"
+                    )
+                return
+            unnamed = sum(1 for c in cards if not c[1])
+            if unnamed:
+                self.alert(
+                    f"{label}: {unnamed} /{directory} card(s) on page {page} have no "
+                    "title link - markup may have changed"
+                )
+            yield page, cards
+        raise FetchError(f"{label}: /{directory} ran past {MAX_PAGES} pages")
+
+    def _filtered(self, directory: str, slug: str, building: str, mall_id: str):
+        """The directory filtered to one building, or None if the site
+        ignores that building value and serves the whole complex."""
+        kept = []
+        for page, cards in self._pages(directory, mall_id, {"building": slug}):
+            elsewhere = [c for c in cards if not same_building(split_location(c[2])[1], building)]
+            if len(elsewhere) >= len(cards) - len(elsewhere):
+                if page == 1:
+                    return None
+                # The filter held on page 1 and gave way mid-directory: no
+                # clean reading of that, so fail rather than guess.
+                raise FetchError(
+                    f"{mall_id}: building filter ignored on /{directory} page {page} - "
+                    f"{len(elsewhere)} of {len(cards)} cards are in other venues"
+                )
+            if elsewhere:
+                self.warn(
+                    f"{mall_id}: skipped {len(elsewhere)} /{directory} card(s) located "
+                    f"elsewhere: {sorted({split_location(c[2])[1] for c in elsewhere})}"
+                )
+            kept.extend(c for c in cards if c not in elsewhere)
+        return kept
+
+    def _complex(self, directory: str) -> list[tuple[str, str, str]]:
+        """Every card in one directory, unfiltered, fetched once per run."""
+        if directory not in self._unfiltered:
+            cards, ids = [], set()
+            for _, page_cards in self._pages(directory, "araneta-city", {}):
+                for card in page_cards:
+                    if card[0] and card[0] in ids:
+                        continue  # a card repeated across pages is one tenant
+                    ids.add(card[0])
+                    cards.append(card)
+            self._unfiltered[directory] = cards
+        return self._unfiltered[directory]
 
     def scrape_mall(self, mall: Mall) -> list[Store]:
         slug, building = mall.extra["slug"], mall.extra["building"]
         stores: list[Store] = []
         seen: set[str] = set()
         for directory in DIRECTORIES:
-            for page in range(1, MAX_PAGES + 1):
-                html = self.fetcher.get_text(
-                    f"{BASE}/{directory}", {"building": slug, "page": page}
+            cards = self._filtered(directory, slug, building, mall.mall_id)
+            if cards is None:
+                # The site no longer filters on this building (Farmers Plaza
+                # since 2026-11). Every card still names its building, so take
+                # this mall's from the unfiltered directory.
+                cards = [
+                    c for c in self._complex(directory)
+                    if same_building(split_location(c[2])[1], building)
+                ]
+                self.warn(
+                    f"{mall.mall_id}: /{directory} ignores building={slug}; took its "
+                    f"{len(cards)} card(s) from the unfiltered directory"
                 )
-                cards = parse_cards(html)
-                if not cards:
-                    if not is_end_page(html):
-                        raise FetchError(
-                            f"{mall.mall_id}: /{directory} page {page} has no tenant cards "
-                            "and is not the directory's end page - challenge or markup change"
-                        )
-                    break
-                unnamed = sum(1 for c in cards if not c[1])
-                if unnamed:
-                    self.alert(
-                        f"{mall.mall_id}: {unnamed} /{directory} card(s) on page {page} have no "
-                        "title link - markup may have changed"
+            for est_id, name, location in cards:
+                if not name:
+                    continue
+                # one establishment, one row: guards against a tenant
+                # being filed under two directories
+                if est_id and est_id in seen:
+                    self.warn(f"{mall.mall_id}: establishment {est_id} listed twice ({name})")
+                    continue
+                seen.add(est_id)
+                # No dedupe by name: a brand with outlets on two floors is
+                # two real tenants, and brand analysis dedupes per mall.
+                stores.append(
+                    Store(
+                        chain=self.chain,
+                        mall_id=mall.mall_id,
+                        store_name_raw=name,
+                        category=directory,
+                        floor=split_location(location)[0],
+                        source="araneta-html",
                     )
-                elsewhere = [c for c in cards if not same_building(split_location(c[2])[1], building)]
-                if len(elsewhere) >= len(cards) - len(elsewhere):
-                    raise FetchError(
-                        f"{mall.mall_id}: building filter ignored on /{directory} page {page} - "
-                        f"{len(elsewhere)} of {len(cards)} cards are in other venues"
-                    )
-                if elsewhere:
-                    self.warn(
-                        f"{mall.mall_id}: skipped {len(elsewhere)} /{directory} card(s) located "
-                        f"elsewhere: {sorted({split_location(c[2])[1] for c in elsewhere})}"
-                    )
-                for est_id, name, location in cards:
-                    floor, where = split_location(location)
-                    if not same_building(where, building) or not name:
-                        continue
-                    # one establishment, one row: guards against a tenant
-                    # being filed under two directories
-                    if est_id and est_id in seen:
-                        self.warn(f"{mall.mall_id}: establishment {est_id} listed twice ({name})")
-                        continue
-                    seen.add(est_id)
-                    # No dedupe by name: a brand with outlets on two floors is
-                    # two real tenants, and brand analysis dedupes per mall.
-                    stores.append(
-                        Store(
-                            chain=self.chain,
-                            mall_id=mall.mall_id,
-                            store_name_raw=name,
-                            category=directory,
-                            floor=floor,
-                            source="araneta-html",
-                        )
-                    )
-            else:
-                raise FetchError(f"{mall.mall_id}: /{directory} ran past {MAX_PAGES} pages")
+                )
         if not stores:
             self.alert(f"{mall.mall_id}: no est-card tenants found - markup may have changed")
         return stores

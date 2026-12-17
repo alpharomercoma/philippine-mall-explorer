@@ -174,6 +174,11 @@ def assemble(chains: list[str], run_date: str) -> tuple[pd.DataFrame, pd.DataFra
         )
 
     malls_df, stores_df, carried = reconcile_collapse(run_date, malls_df, stores_df)
+    stores_df, kept = carry_failed_malls(run_date, stores_df, failed_malls, carried | set(failed_chains))
+    warnings.extend(
+        f"[{chain}] {mall_id}: scrape failed; kept its {n:,} stores from the {date} snapshot"
+        for (chain, mall_id), (date, n) in sorted(kept.items())
+    )
     if carried:
         confirmed_empty = {(c, m) for c, m in confirmed_empty if c not in carried}
         warnings.extend(
@@ -227,6 +232,51 @@ def check(run_date: str) -> bool:
         print("\nWorth a look, not failing the check:\n")
         print("\n".join(f"- {n}" for n in notices))
     return not problems
+
+
+def carry_failed_malls(
+    run_date: str,
+    stores_df: pd.DataFrame,
+    failed_malls: dict[str, dict[str, str]],
+    skip_chains: set[str],
+) -> tuple[pd.DataFrame, dict[tuple[str, str], tuple[str, int]]]:
+    """Keep the last known rows for any single mall whose scrape raised.
+
+    `reconcile_collapse` protects a chain that collapses as a whole, but one
+    failed mall inside a healthy chain fell through it: on 2026-12-02 Farmers
+    Plaza's scrape raised and the monthly run published it with 0 tenants
+    against 205 the month before. A mall that raised is not an empty mall, so
+    it keeps the rows of the newest earlier snapshot that has any. Those rows
+    keep their own `scraped_at`, which says how stale they are, and the mall
+    stays in `failed_malls`, so the weekly check still fails until the scraper
+    is fixed.
+
+    Returns the stores frame and, per carried mall, (snapshot date, row count).
+    """
+    wanted = {
+        (chain, mall_id)
+        for chain, malls in failed_malls.items()
+        if chain not in skip_chains
+        for mall_id in malls
+    }
+    if not stores_df.empty:
+        wanted -= set(zip(stores_df["chain"], stores_df["mall_id"], strict=True))
+    found: dict[tuple[str, str], tuple[str, int]] = {}
+    pieces = [stores_df]
+    for date in sorted((r for r in storage.runs() if r < run_date), reverse=True):
+        if not wanted - found.keys():
+            break
+        prev = storage.read(date, storage.SCRAPE, "stores")
+        if prev is None or prev.empty:
+            continue
+        for chain, mall_id in sorted(wanted - found.keys()):
+            rows = prev[(prev["chain"] == chain) & (prev["mall_id"] == mall_id)]
+            if len(rows):
+                pieces.append(rows)
+                found[(chain, mall_id)] = (date, len(rows))
+    if not found:
+        return stores_df, {}
+    return pd.concat(pieces, ignore_index=True), found
 
 
 def reconcile_collapse(
