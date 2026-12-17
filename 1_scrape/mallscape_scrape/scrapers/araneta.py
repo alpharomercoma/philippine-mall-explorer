@@ -136,7 +136,7 @@ class AranetaScraper(MallChainScraper):
 
     def __init__(self, fetcher):
         super().__init__(fetcher)
-        self._unfiltered: dict[tuple[str, bool], list[tuple[str, str, str]]] = {}
+        self._unfiltered: dict[str, list[tuple[str, str, str]]] = {}
 
     def discover_malls(self) -> list[Mall]:
         self._check_roster()
@@ -239,12 +239,12 @@ class AranetaScraper(MallChainScraper):
     def _complex(self, directory: str) -> list[tuple[str, str, str]]:
         """Every card in one directory, unfiltered, fetched once per run.
 
-        Keyed on whether the fetcher is bypassing its cache: the empty-mall
-        retry in `scrape_all` reads past the cache, and a memo filled from
-        cached pages would answer it with the same stale cards.
+        Not while the fetcher is bypassing its cache: that is the empty-mall
+        retry in `scrape_all`, which has to see the live site every time, not
+        a memo filled earlier in the run.
         """
-        key = (directory, bool(getattr(self.fetcher, "_bypass", False)))
-        if key not in self._unfiltered:
+        live = bool(getattr(self.fetcher, "_bypass", False))
+        if live or directory not in self._unfiltered:
             cards, ids = [], set()
             for _, page_cards in self._pages(directory, "araneta-city", {}):
                 for card in page_cards:
@@ -252,8 +252,10 @@ class AranetaScraper(MallChainScraper):
                         continue  # a card repeated across pages is one tenant
                     ids.add(card[0])
                     cards.append(card)
-            self._unfiltered[key] = cards
-        return self._unfiltered[key]
+            if live:
+                return cards
+            self._unfiltered[directory] = cards
+        return self._unfiltered[directory]
 
     def scrape_mall(self, mall: Mall) -> list[Store]:
         slug, building = mall.extra["slug"], mall.extra["building"]

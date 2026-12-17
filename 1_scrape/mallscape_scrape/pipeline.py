@@ -181,7 +181,7 @@ def assemble(chains: list[str], run_date: str) -> tuple[pd.DataFrame, pd.DataFra
         )
 
     malls_df, stores_df, carried = reconcile_collapse(run_date, malls_df, stores_df)
-    stores_df, kept = carry_failed_malls(run_date, stores_df, failed_malls, set(failed_chains))
+    stores_df, kept = carry_failed_malls(run_date, malls_df, stores_df, failed_malls, set(failed_chains))
     warnings.extend(
         f"[{chain}] {mall_id}: scrape failed; kept its {n:,} stores from the {date} snapshot"
         for (chain, mall_id), (date, n) in sorted(kept.items())
@@ -243,6 +243,7 @@ def check(run_date: str) -> bool:
 
 def carry_failed_malls(
     run_date: str,
+    malls_df: pd.DataFrame,
     stores_df: pd.DataFrame,
     failed_malls: dict[str, dict[str, str]],
     skip_chains: set[str],
@@ -259,22 +260,27 @@ def carry_failed_malls(
     is fixed.
 
     The search walks back past snapshots where the mall's scrape also failed
-    (Farmers Plaza on 2026-12-02), but stops at one where it was empty without
-    failing: that run saw the directory empty, and restoring older tenants
-    past it could bring back a closed mall's shops. It also stops at
-    CARRY_MAX_DAYS, so stale rows are never older than that.
+    (Farmers Plaza on 2026-12-02), and past any whose health record cannot
+    say. It stops at one whose health record shows the chain scraped cleanly
+    with the mall listed and empty: that run saw the directory empty, and
+    restoring older tenants past it could bring back a closed mall's shops.
+    Rows whose own `scraped_at` is older than CARRY_MAX_DAYS are never
+    carried, however many snapshots carried them before.
 
-    A chain carried whole by `reconcile_collapse` is searched too: its rows
-    are the previous snapshot's, which may already lack the mall.
+    Only malls in this run's mall rows are carried, so a store never lands
+    without its mall. A chain carried whole by `reconcile_collapse` is
+    searched too: its rows are the previous snapshot's, which may already
+    lack the mall.
 
     Returns the stores frame and, per carried mall, (snapshot date, row count).
     """
+    present = set(zip(malls_df["chain"], malls_df["mall_id"], strict=True)) if not malls_df.empty else set()
     wanted = {
         (chain, mall_id)
         for chain, malls in failed_malls.items()
         if chain not in skip_chains
         for mall_id in malls
-    }
+    } & present
     if not stores_df.empty:
         wanted -= set(zip(stores_df["chain"], stores_df["mall_id"], strict=True))
     found: dict[tuple[str, str], tuple[str, int]] = {}
@@ -288,32 +294,46 @@ def carry_failed_malls(
             continue
         prev_malls = storage.read(date, storage.SCRAPE, "malls")
         listed = set() if prev_malls is None else set(zip(prev_malls["chain"], prev_malls["mall_id"], strict=True))
-        failed_then = _failed_in(date)
+        clean = _scraped_cleanly(date)
         for chain, mall_id in sorted(wanted):
             rows = prev[(prev["chain"] == chain) & (prev["mall_id"] == mall_id)]
+            if "scraped_at" in rows.columns:
+                rows = rows[rows["scraped_at"].astype(str) >= oldest]
             if len(rows):
                 pieces.append(rows)
                 found[(chain, mall_id)] = (date, len(rows))
                 wanted.discard((chain, mall_id))
-            elif (chain, mall_id) in listed and (chain, mall_id) not in failed_then:
-                wanted.discard((chain, mall_id))  # empty there, and not by failure
+            elif (chain, mall_id) in listed and (chain, mall_id) in clean:
+                wanted.discard((chain, mall_id))  # seen empty by a clean scrape
     if not found:
         return stores_df, {}
     return pd.concat(pieces, ignore_index=True), found
 
 
-def _failed_in(run_date: str) -> set[tuple[str, str]]:
-    """(chain, mall_id) of every mall whose scrape raised in that run, read
-    back from its health record. A run without one vouches for nothing."""
+def _scraped_cleanly(run_date: str) -> set[tuple[str, str]]:
+    """(chain, mall_id) of every mall that run scraped without failing: its
+    chain was scraped, neither failed outright nor carried forward, and the
+    mall itself did not raise. Read from the run's health record; a run
+    without one vouches for nothing."""
     path = health_path(run_date)
-    if not path.exists():
+    malls = storage.read(run_date, storage.SCRAPE, "malls")
+    if not path.exists() or malls is None:
         return set()
-    failed = set()
-    for problem in json.loads(path.read_text())["problems"]:
-        match = re.match(r"([a-z]+): FAILED ([^:]+):", problem)
+    health = json.loads(path.read_text())
+    bad_chains, bad_malls = set(), set()
+    for problem in health["problems"]:
+        chain, _, rest = problem.partition(": ")
+        if rest.startswith(("scrape failed entirely", "listings collapsed")):
+            bad_chains.add(chain)
+        match = re.match(r"FAILED ([^:]+):", rest)
         if match:
-            failed.add((match.group(1), match.group(2)))
-    return failed
+            bad_malls.add((chain, match.group(1)))
+    ok_chains = set(health.get("chains", [])) - bad_chains
+    return {
+        (chain, mall_id)
+        for chain, mall_id in zip(malls["chain"], malls["mall_id"], strict=True)
+        if chain in ok_chains and (chain, mall_id) not in bad_malls
+    }
 
 
 def reconcile_collapse(

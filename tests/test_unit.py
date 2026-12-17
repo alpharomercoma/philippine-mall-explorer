@@ -411,12 +411,12 @@ class TestCarryFailedMalls:
     """One mall whose scrape raised keeps its last known rows, so a monthly
     run does not publish it empty (Farmers Plaza, 2026-12-02)."""
 
-    def wire(self, monkeypatch, snapshots, malls=None, failed=None):
+    def wire(self, monkeypatch, snapshots, malls=None, clean=None):
         import pandas as pd
 
         from mallscape_scrape import pipeline
 
-        malls, failed = malls or {}, failed or {}
+        malls, clean = malls or {}, clean or {}
 
         def read(date, stage, name):
             if name == "stores":
@@ -427,8 +427,15 @@ class TestCarryFailedMalls:
 
         monkeypatch.setattr(pipeline.storage, "runs", lambda: sorted(snapshots))
         monkeypatch.setattr(pipeline.storage, "read", read)
-        monkeypatch.setattr(pipeline, "_failed_in", lambda date: failed.get(date, set()))
+        monkeypatch.setattr(pipeline, "_scraped_cleanly", lambda date: clean.get(date, set()))
         return pipeline
+
+    @staticmethod
+    def malls_of(stores, extra=(("araneta", "farmers-plaza"),)):
+        import pandas as pd
+
+        keys = set(extra) | (set(zip(stores["chain"], stores["mall_id"], strict=True)) if len(stores) else set())
+        return pd.DataFrame(sorted(keys), columns=["chain", "mall_id"])
 
     def rows(self, chain, mall_id, n, date):
         return [{"chain": chain, "mall_id": mall_id, "store_name_raw": f"s{i}", "scraped_at": date} for i in range(n)]
@@ -442,8 +449,7 @@ class TestCarryFailedMalls:
             "2026-12-02": self.rows("araneta", "ali-mall", 3, "2026-12-02"),
         })
         today = pd.DataFrame(self.rows("araneta", "ali-mall", 4, "2027-01-02"))
-        stores, kept = pipeline.carry_failed_malls(
-            "2027-01-02", today, {"araneta": {"farmers-plaza": "FAILED"}}, set()
+        stores, kept = pipeline.carry_failed_malls("2027-01-02", self.malls_of(today), today, {"araneta": {"farmers-plaza": "FAILED"}}, set()
         )
         assert kept == {("araneta", "farmers-plaza"): ("2026-11-02", 205)}
         plaza = stores[stores["mall_id"] == "farmers-plaza"]
@@ -455,8 +461,7 @@ class TestCarryFailedMalls:
 
         pipeline = self.wire(monkeypatch, {"2026-11-02": self.rows("araneta", "farmers-plaza", 5, "2026-11-02")})
         empty = pd.DataFrame(columns=["chain", "mall_id"])
-        stores, kept = pipeline.carry_failed_malls(
-            "2027-01-02", empty, {"araneta": {"farmers-plaza": "FAILED"}}, {"araneta"}
+        stores, kept = pipeline.carry_failed_malls("2027-01-02", self.malls_of(empty), empty, {"araneta": {"farmers-plaza": "FAILED"}}, {"araneta"}
         )
         assert kept == {} and stores.empty
 
@@ -468,9 +473,10 @@ class TestCarryFailedMalls:
         pipeline = self.wire(monkeypatch, {
             "2026-11-02": self.rows("araneta", "farmers-plaza", 205, "2026-11-02"),
             "2026-12-02": self.rows("araneta", "ali-mall", 3, "2026-12-02"),
-        }, malls={"2026-12-02": [("araneta", "farmers-plaza"), ("araneta", "ali-mall")]})
+        }, malls={"2026-12-02": [("araneta", "farmers-plaza"), ("araneta", "ali-mall")]},
+           clean={"2026-12-02": {("araneta", "farmers-plaza"), ("araneta", "ali-mall")}})
         today = pd.DataFrame(self.rows("araneta", "ali-mall", 4, "2027-01-02"))
-        _, kept = pipeline.carry_failed_malls("2027-01-02", today, {"araneta": {"farmers-plaza": "x"}}, set())
+        _, kept = pipeline.carry_failed_malls("2027-01-02", self.malls_of(today), today, {"araneta": {"farmers-plaza": "x"}}, set())
         assert kept == {}
 
     def test_it_reaches_past_a_snapshot_where_the_mall_also_failed(self, monkeypatch):
@@ -480,17 +486,60 @@ class TestCarryFailedMalls:
             "2026-11-02": self.rows("araneta", "farmers-plaza", 205, "2026-11-02"),
             "2026-12-02": self.rows("araneta", "ali-mall", 3, "2026-12-02"),
         }, malls={"2026-12-02": [("araneta", "farmers-plaza"), ("araneta", "ali-mall")]},
-           failed={"2026-12-02": {("araneta", "farmers-plaza")}})
+           clean={"2026-12-02": {("araneta", "ali-mall")}})
         today = pd.DataFrame(self.rows("araneta", "ali-mall", 4, "2027-01-02"))
-        _, kept = pipeline.carry_failed_malls("2027-01-02", today, {"araneta": {"farmers-plaza": "x"}}, set())
+        _, kept = pipeline.carry_failed_malls("2027-01-02", self.malls_of(today), today, {"araneta": {"farmers-plaza": "x"}}, set())
         assert kept == {("araneta", "farmers-plaza"): ("2026-11-02", 205)}
+
+    def test_rows_carried_before_keep_their_age_against_the_cap(self, monkeypatch):
+        """The cap is on the rows' own scrape date, not on the snapshot that
+        last carried them, or a mall could stay frozen forever."""
+        import pandas as pd
+
+        pipeline = self.wire(monkeypatch, {"2026-12-01": self.rows("araneta", "farmers-plaza", 9, "2026-01-01")})
+        today = pd.DataFrame(self.rows("araneta", "ali-mall", 4, "2027-01-02"))
+        _, kept = pipeline.carry_failed_malls("2027-01-02", self.malls_of(today), today, {"araneta": {"farmers-plaza": "x"}}, set())
+        assert kept == {}
+
+    def test_a_mall_without_a_row_this_run_is_never_carried(self, monkeypatch):
+        """Stores without their mall would fail snapshot validation."""
+        import pandas as pd
+
+        pipeline = self.wire(monkeypatch, {"2026-11-02": self.rows("araneta", "farmers-plaza", 5, "2026-11-02")})
+        today = pd.DataFrame(self.rows("araneta", "ali-mall", 4, "2027-01-02"))
+        _, kept = pipeline.carry_failed_malls(
+            "2027-01-02", self.malls_of(today, extra=()), today, {"araneta": {"farmers-plaza": "x"}}, set()
+        )
+        assert kept == {}
+
+    def test_a_health_record_vouches_only_for_clean_scrapes(self, tmp_path, monkeypatch):
+        import pandas as pd
+
+        from mallscape_scrape import pipeline
+
+        health = tmp_path / "health.json"
+        health.write_text(json.dumps({
+            "chains": ["araneta", "ortigas", "sm"],
+            "problems": [
+                "ortigas: scrape failed entirely (DNSError: x)",
+                "araneta: FAILED farmers-plaza: FetchError: farmers-plaza: building filter ignored",
+                "sm: listings collapsed against the previous snapshot; its rows were carried forward",
+            ],
+        }))
+        malls = pd.DataFrame([("araneta", "farmers-plaza"), ("araneta", "ali-mall"), ("ortigas", "o"),
+                              ("sm", "s"), ("ayala", "a")], columns=["chain", "mall_id"])
+        monkeypatch.setattr(pipeline, "health_path", lambda date: health)
+        monkeypatch.setattr(pipeline.storage, "read", lambda *a: malls)
+        assert pipeline._scraped_cleanly("2026-12-02") == {("araneta", "ali-mall")}
+        health.unlink()
+        assert pipeline._scraped_cleanly("2026-12-02") == set()
 
     def test_rows_older_than_the_cap_are_not_carried(self, monkeypatch):
         import pandas as pd
 
         pipeline = self.wire(monkeypatch, {"2026-06-01": self.rows("araneta", "farmers-plaza", 9, "2026-06-01")})
         today = pd.DataFrame(self.rows("araneta", "ali-mall", 4, "2027-01-02"))
-        _, kept = pipeline.carry_failed_malls("2027-01-02", today, {"araneta": {"farmers-plaza": "x"}}, set())
+        _, kept = pipeline.carry_failed_malls("2027-01-02", self.malls_of(today), today, {"araneta": {"farmers-plaza": "x"}}, set())
         assert kept == {}
 
     def test_a_mall_never_seen_before_stays_empty(self, monkeypatch):
@@ -498,7 +547,8 @@ class TestCarryFailedMalls:
 
         pipeline = self.wire(monkeypatch, {"2026-11-02": self.rows("sm", "sm-a", 5, "2026-11-02")})
         today = pd.DataFrame(self.rows("sm", "sm-a", 5, "2027-01-02"))
-        stores, kept = pipeline.carry_failed_malls("2027-01-02", today, {"sm": {"sm-new": "FAILED"}}, set())
+        stores, kept = pipeline.carry_failed_malls(
+            "2027-01-02", self.malls_of(today, extra=(("sm", "sm-new"),)), today, {"sm": {"sm-new": "FAILED"}}, set())
         assert kept == {} and len(stores) == 5
 
 
@@ -604,6 +654,16 @@ class TestAranetaDirectories:
         s.fetcher._bypass = True
         s.scrape_mall(plaza)
         assert any("building" not in p for _, p in s.fetcher.calls[before:] if p)
+
+    def test_every_live_retry_fetches_the_unfiltered_pages_again(self):
+        s = self.make(self.complex_fetcher())
+        plaza = next(m for m in s.discover_malls() if m.mall_id == "farmers-plaza")
+        s.fetcher._bypass = True
+        s.scrape_mall(plaza)
+        first = len(s.fetcher.calls)
+        s.scrape_mall(plaza)
+        unfiltered = [p for _, p in s.fetcher.calls[first:] if p and "building" not in p]
+        assert len(unfiltered) == 11
 
     def test_the_unfiltered_directory_is_read_once_per_run(self):
         s = self.make(self.complex_fetcher())
