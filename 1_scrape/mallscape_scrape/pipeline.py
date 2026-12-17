@@ -261,8 +261,8 @@ def carry_failed_malls(
 
     The search walks back past snapshots where the mall's scrape also failed
     (Farmers Plaza on 2026-12-02), and past any whose health record cannot
-    say. It stops at one whose health record shows the chain scraped cleanly
-    with the mall listed and empty: that run saw the directory empty, and
+    say. It stops at one whose health record shows the chain scraped with no
+    problem at all and the mall listed and empty: that run saw the directory empty, and
     restoring older tenants past it could bring back a closed mall's shops.
     Rows whose own `scraped_at` is older than CARRY_MAX_DAYS are never
     carried, however many snapshots carried them before.
@@ -291,7 +291,7 @@ def carry_failed_malls(
             break
         prev = storage.read(date, storage.SCRAPE, "stores")
         if prev is None or prev.empty:
-            continue
+            prev = pd.DataFrame(columns=["chain", "mall_id"])
         prev_malls = storage.read(date, storage.SCRAPE, "malls")
         listed = set() if prev_malls is None else set(zip(prev_malls["chain"], prev_malls["mall_id"], strict=True))
         clean = _scraped_cleanly(date)
@@ -311,28 +311,23 @@ def carry_failed_malls(
 
 
 def _scraped_cleanly(run_date: str) -> set[tuple[str, str]]:
-    """(chain, mall_id) of every mall that run scraped without failing: its
-    chain was scraped, neither failed outright nor carried forward, and the
-    mall itself did not raise. Read from the run's health record; a run
-    without one vouches for nothing."""
+    """(chain, mall_id) of every mall in a run whose chain it scraped with
+    nothing wrong at all: listed in the health record's chains and named in
+    none of its problems. Any problem for a chain (a failure, a carry, an
+    alert such as "no tenant cards found") means that run cannot vouch for
+    an empty mall of that chain. A run without a health record or a mall
+    list vouches for nothing."""
     path = health_path(run_date)
     malls = storage.read(run_date, storage.SCRAPE, "malls")
     if not path.exists() or malls is None:
         return set()
     health = json.loads(path.read_text())
-    bad_chains, bad_malls = set(), set()
-    for problem in health["problems"]:
-        chain, _, rest = problem.partition(": ")
-        if rest.startswith(("scrape failed entirely", "listings collapsed")):
-            bad_chains.add(chain)
-        match = re.match(r"FAILED ([^:]+):", rest)
-        if match:
-            bad_malls.add((chain, match.group(1)))
-    ok_chains = set(health.get("chains", [])) - bad_chains
+    troubled = {re.split(r"[:\s]", problem, maxsplit=1)[0] for problem in health["problems"]}
+    ok_chains = set(health.get("chains", [])) - troubled
     return {
         (chain, mall_id)
         for chain, mall_id in zip(malls["chain"], malls["mall_id"], strict=True)
-        if chain in ok_chains and (chain, mall_id) not in bad_malls
+        if chain in ok_chains
     }
 
 
