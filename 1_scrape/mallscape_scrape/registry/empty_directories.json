@@ -26,11 +26,6 @@
       "evidence": "The tenants API returns counts:0 for mallCode SMKT, and the public directory page /mall-directory/sm-makati/shops/ answers 404.",
       "checked": "2026-08-30"
     },
-    "sm:sm-nuvali": {
-      "name": "SM Nuvali",
-      "evidence": "Listed as mallCode SNUV (first seen in the 2026-11-16 scrape), and its information page shows the mall open 10:00 AM - 09:00 PM daily. The tenants API returns counts:0 for mallCode SNUV, and the public directory page /mall-directory/sm-nuvali/shops/ answers 404.",
-      "checked": "2026-11-28"
-    },
     "waltermart:mabalacat": {
       "name": "WalterMart Mabalacat",
       "evidence": "The mall page offers no category links, and all six category pages render the empty-state alert 'No store available.' with no tenant anchors.",

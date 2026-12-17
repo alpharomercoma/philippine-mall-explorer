@@ -7,6 +7,7 @@ protect against parser regressions while refactoring.
 
 import contextlib
 import json
+import re
 from collections import Counter
 from pathlib import Path
 from typing import ClassVar
@@ -406,6 +407,61 @@ class TestCollapseReconcile:
         assert carried == set()
 
 
+class TestCarryFailedMalls:
+    """One mall whose scrape raised keeps its last known rows, so a monthly
+    run does not publish it empty (Farmers Plaza, 2026-12-02)."""
+
+    def wire(self, monkeypatch, snapshots):
+        import pandas as pd
+
+        from mallscape_scrape import pipeline
+
+        monkeypatch.setattr(pipeline.storage, "runs", lambda: sorted(snapshots))
+        monkeypatch.setattr(
+            pipeline.storage, "read",
+            lambda date, stage, name: pd.DataFrame(snapshots[date]) if name == "stores" else None,
+        )
+        return pipeline
+
+    def rows(self, chain, mall_id, n, date):
+        return [{"chain": chain, "mall_id": mall_id, "store_name_raw": f"s{i}", "scraped_at": date} for i in range(n)]
+
+    def test_a_failed_mall_keeps_the_newest_snapshot_that_had_rows(self, monkeypatch):
+        import pandas as pd
+
+        pipeline = self.wire(monkeypatch, {
+            "2026-11-02": self.rows("araneta", "farmers-plaza", 205, "2026-11-02"),
+            # last month's run already published it empty: skip past that
+            "2026-12-02": self.rows("araneta", "ali-mall", 3, "2026-12-02"),
+        })
+        today = pd.DataFrame(self.rows("araneta", "ali-mall", 4, "2027-01-02"))
+        stores, kept = pipeline.carry_failed_malls(
+            "2027-01-02", today, {"araneta": {"farmers-plaza": "FAILED"}}, set()
+        )
+        assert kept == {("araneta", "farmers-plaza"): ("2026-11-02", 205)}
+        plaza = stores[stores["mall_id"] == "farmers-plaza"]
+        assert len(plaza) == 205 and set(plaza["scraped_at"]) == {"2026-11-02"}
+        assert (stores["mall_id"] == "ali-mall").sum() == 4
+
+    def test_chains_already_carried_are_left_alone(self, monkeypatch):
+        import pandas as pd
+
+        pipeline = self.wire(monkeypatch, {"2026-11-02": self.rows("araneta", "farmers-plaza", 5, "2026-11-02")})
+        empty = pd.DataFrame(columns=["chain", "mall_id"])
+        stores, kept = pipeline.carry_failed_malls(
+            "2027-01-02", empty, {"araneta": {"farmers-plaza": "FAILED"}}, {"araneta"}
+        )
+        assert kept == {} and stores.empty
+
+    def test_a_mall_never_seen_before_stays_empty(self, monkeypatch):
+        import pandas as pd
+
+        pipeline = self.wire(monkeypatch, {"2026-11-02": self.rows("sm", "sm-a", 5, "2026-11-02")})
+        today = pd.DataFrame(self.rows("sm", "sm-a", 5, "2027-01-02"))
+        stores, kept = pipeline.carry_failed_malls("2027-01-02", today, {"sm": {"sm-new": "FAILED"}}, set())
+        assert kept == {} and len(stores) == 5
+
+
 class TestAranetaDirectories:
     """aranetacity.com after its October 2026 rebuild: three directories per
     mall, filtered by building and paginated. Fixtures are Ali Mall's full set
@@ -421,7 +477,7 @@ class TestAranetaDirectories:
             if url.endswith("/malls"):
                 return (FIXTURES / "araneta-malls.html").read_text()
             directory = url.rsplit("/", 1)[1]
-            key = (directory, params["building"], params["page"])
+            key = (directory, (params or {}).get("building"), (params or {}).get("page"))
             if key in self.pages:
                 return self.pages[key]
             path = FIXTURES / f"araneta-ali-mall-{directory}-p{params['page']}.html"
@@ -434,6 +490,7 @@ class TestAranetaDirectories:
         s = AranetaScraper.__new__(AranetaScraper)
         s.warnings = []
         s.alerts, s.failed = [], {}
+        s._unfiltered = {}
         s.fetcher = fetcher or self.FakeFetcher()
         return s
 
@@ -463,15 +520,71 @@ class TestAranetaDirectories:
         assert by_name["Arlinfi's Biko Bumbong"].floor == "Food Gallery"
         assert "Tokyo Tokyo" in by_name, "names are stripped and entity-decoded"
 
-    def test_an_ignored_building_filter_raises_instead_of_misattributing(self):
-        """An unknown building value makes the site list the whole complex.
-        Serving Ali Mall's pages for Farmers Plaza is exactly that shape."""
+    def complex_fetcher(self):
+        """A site that ignores building=farmers-plaza (it serves the whole
+        complex, here Ali Mall's pages) and whose unfiltered directory
+        files the first five shopping cards and two dining cards under
+        Farmers Plaza, as it has since 2026-11."""
+        pages = {}
+        for directory, n, relabel in (("shopping", 3, 5), ("dining", 2, 2), ("services", 3, 0)):
+            for page in range(1, n + 1):
+                html = (FIXTURES / f"araneta-ali-mall-{directory}-p{page}.html").read_text()
+                if page == 1 and relabel:
+                    html = re.sub(r"(<div class=\"est-card-location\">.*?<span>[^<,]*,) Ali Mall",
+                                  r"\1 Farmers Plaza", html, count=relabel, flags=re.S)
+                pages[(directory, None, page)] = html
+        return self.FakeFetcher(pages)
+
+    def test_an_ignored_building_filter_falls_back_to_the_unfiltered_directory(self):
+        """Since 2026-11 the site ignores every value for Farmers Plaza and
+        lists the whole complex. Its tenants are taken from the unfiltered
+        directories by the building each card names, not attributed wholesale."""
+        s = self.make(self.complex_fetcher())
+        plaza = next(m for m in s.discover_malls() if m.mall_id == "farmers-plaza")
+        stores = s.scrape_mall(plaza)
+        assert Counter(x.category for x in stores) == {"shopping": 5, "dining": 2}
+        assert all(x.mall_id == "farmers-plaza" for x in stores)
+        assert s.alerts == []
+        assert sum("unfiltered directory" in w for w in s.warnings) == 3
+
+    def test_the_unfiltered_directory_is_read_once_per_run(self):
+        s = self.make(self.complex_fetcher())
+        plaza = next(m for m in s.discover_malls() if m.mall_id == "farmers-plaza")
+        s.scrape_mall(plaza)
+        s.scrape_mall(plaza)
+        unfiltered = [c for c in s.fetcher.calls if c[1] and "building" not in c[1]]
+        # 3 + 2 + 3 pages and one end page per directory, fetched once
+        assert len(unfiltered) == 11
+
+    def test_a_filter_that_gives_way_mid_directory_raises(self):
+        """Page 1 filtered and page 2 did not: no clean reading, so fail."""
         from mallscape_scrape.fetch import FetchError
 
+        whole = (FIXTURES / "araneta-ali-mall-shopping-p2.html").read_text().replace("Ali Mall", "Gateway Mall 1")
+        s = self.make(self.FakeFetcher({("shopping", "ali-mall", 2): whole}))
+        with pytest.raises(FetchError, match="building filter ignored on /shopping page 2"):
+            s.scrape_mall(self.ali_mall(s))
+
+    def roster_without(self, s, slug, building_list=True):
+        roster = (FIXTURES / "araneta-malls.html").read_text()
+        roster = re.sub(rf'<a[^>]*href="/shopping\?building={slug}"[^>]*>', "<a>", roster)
+        shopping = (FIXTURES / "araneta-ali-mall-shopping-p1.html").read_text()
+        if not building_list:
+            shopping = shopping.replace("Farmers Plaza", "Somewhere Else")
+        s.fetcher.get_text = lambda url, params=None: roster if url.endswith("/malls") else shopping
+
+    def test_a_mall_off_the_roster_but_still_in_the_directory_is_only_a_warning(self):
         s = self.make()
-        plaza = next(m for m in s.discover_malls() if m.mall_id == "farmers-plaza")
-        with pytest.raises(FetchError, match="building filter ignored"):
-            s.scrape_mall(plaza)
+        self.roster_without(s, "farmers-plaza")
+        s.discover_malls()
+        assert s.alerts == []
+        assert any("still in the directory's building list" in w for w in s.warnings)
+
+    def test_a_mall_gone_from_the_roster_and_the_directory_is_an_alert(self):
+        s = self.make()
+        self.roster_without(s, "farmers-plaza", building_list=False)
+        s.discover_malls()
+        assert any("no longer on /malls" in a and "farmers-plaza" in a for a in s.alerts)
 
     def test_a_stray_card_from_another_venue_is_skipped_and_reported(self):
         page = (FIXTURES / "araneta-ali-mall-shopping-p3.html").read_text()
